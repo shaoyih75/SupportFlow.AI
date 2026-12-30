@@ -57,6 +57,27 @@ class NotFoundError(AppError):
         self.code = f"{resource.upper()}_NOT_FOUND"
 
 
+class RateLimitedError(AppError):
+    """429: the caller is over its quota. Retry-After says when the window ends."""
+
+    status_code = 429
+    code = "RATE_LIMITED"
+
+    def __init__(self, retry_after: int):
+        super().__init__(f"Too many requests. Try again in {retry_after} seconds.")
+        self.headers = {"Retry-After": str(retry_after)}
+
+
+class ServiceUnavailableError(AppError):
+    """503: something this request cannot do without is down. Not the caller's fault."""
+
+    status_code = 503
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 def _error(request: Request, status_code: int, code: str, message: str, details=None, headers=None) -> JSONResponse:
     body = {"code": code, "message": message, "request_id": getattr(request.state, "request_id", None)}
     if details is not None:

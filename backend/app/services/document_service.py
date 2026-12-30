@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.orm import Session
 
+from app.cache.model_cache import CacheStatus, ModelCache
 from app.config import MAX_UPLOAD_BYTES, UPLOAD_URL_EXPIRES_SECONDS
 from app.db.base import utcnow
 from app.db.session import transaction
@@ -44,11 +45,17 @@ def clean_filename(raw: str) -> str:
     return re.sub(r"[\x00-\x1f\x7f]", "", name).strip()
 
 
+def _cache_key(workspace_id: UUID, document_id: UUID) -> str:
+    # The workspace is part of the key, so another workspace's id can never hit this entry.
+    return f"sf:{workspace_id}:doc:{document_id}"
+
+
 class DocumentService:
-    def __init__(self, session: Session, documents: DocumentRepository, storage: S3Storage):
+    def __init__(self, session: Session, documents: DocumentRepository, storage: S3Storage, cache: ModelCache):
         self.session = session
         self.documents = documents
         self.storage = storage
+        self.cache = cache
 
     # ---------- step 1 ----------
 
@@ -109,6 +116,7 @@ class DocumentService:
                 if document.status != "EXPIRED":
                     with transaction(self.session):
                         self.documents.update(document, {"status": "EXPIRED"})
+                    self.cache.invalidate(_cache_key(workspace_id, document_id))
                 raise ConflictError("UPLOAD_EXPIRED", "This upload has expired. Start a new upload.")
             # Retryable: the client may call complete before S3 finished, or never uploaded.
             raise ConflictError("UPLOAD_NOT_FOUND", "The file has not arrived in S3 yet. Upload it, then retry.")
@@ -123,6 +131,8 @@ class DocumentService:
 
         with transaction(self.session):
             self.documents.update(document, {"status": "UPLOADED", "uploaded_at": utcnow()})
+        # After the commit, never before: a reader in between would put the old status back.
+        self.cache.invalidate(_cache_key(workspace_id, document_id))
         return DocumentResponse.model_validate(document)
 
     def _verify(self, document: Document, stored: StoredObject) -> str | None:
@@ -146,8 +156,14 @@ class DocumentService:
     def list(self, workspace_id: UUID) -> list[DocumentResponse]:
         return [DocumentResponse.model_validate(d) for d in self.documents.list(workspace_id)]
 
-    def get(self, workspace_id: UUID, document_id: UUID) -> DocumentResponse:
-        return DocumentResponse.model_validate(self._get_or_404(workspace_id, document_id))
+    def get(self, workspace_id: UUID, document_id: UUID) -> tuple[DocumentResponse, CacheStatus]:
+        """The only cached read here. Uploads and download links decide on the status, so they
+        always read PostgreSQL."""
+        return self.cache.read_through(
+            _cache_key(workspace_id, document_id),
+            DocumentResponse,
+            lambda: DocumentResponse.model_validate(self._get_or_404(workspace_id, document_id)),
+        )
 
     def download_url(self, workspace_id: UUID, document_id: UUID) -> DownloadUrlResponse:
         document = self._get_or_404(workspace_id, document_id)

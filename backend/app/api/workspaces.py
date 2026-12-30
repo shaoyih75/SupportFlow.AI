@@ -30,10 +30,13 @@ def create_workspace(
 @router.get("/{workspace_id}", response_model=WorkspaceResponse)
 def get_workspace(
     workspace_id: UUID,
+    response: Response,
     membership: WorkspaceMember = Depends(can_read),
     service: WorkspaceService = Depends(get_workspace_service),
 ):
-    return service.get(membership)
+    """Cached, except your role. The `X-Cache` header says HIT, MISS or BYPASS (Redis is down)."""
+    workspace, response.headers["X-Cache"] = service.get(membership)
+    return workspace
 
 
 @router.get("/{workspace_id}/members", response_model=list[MemberResponse])

@@ -6,7 +6,7 @@
 
 - 浏览器里打开 http://localhost:3000 能用的网站
 - 一个跑在 Docker 里的 PostgreSQL 数据库，里面有演示数据
-- 能通过的 24 个测试
+- 能通过的 72 个测试
 - 3 个演示账号（OWNER / MEMBER / VIEWER），能体验登录和权限控制
 
 ---
@@ -72,7 +72,7 @@
 ```text
 第 1 步  安装工具（只做一次）
 第 2 步  下载代码
-第 3 步  终端 1：启动数据库和 S3（Docker）
+第 3 步  终端 1：启动数据库、S3 和 Redis（Docker）
 第 4 步  终端 2：后端 —— 装依赖 → 建表 → 写演示数据 → 启动
 第 5 步  终端 3：前端 —— 装依赖 → 启动
 第 6 步  浏览器里验证 + 跑测试
@@ -167,7 +167,7 @@ ls
 
 ---
 
-## 第 3 步：启动数据库和 S3（终端 1，项目根目录）
+## 第 3 步：启动数据库、S3 和 Redis（终端 1，项目根目录）
 
 确认 Docker 应用已经打开，然后：
 
@@ -175,18 +175,20 @@ ls
 docker compose up -d --wait
 ```
 
-这条命令会启动两个容器：
+这条命令会启动三个容器：
 
 - `db`：PostgreSQL 数据库，存 ticket、用户、文档信息等数据。
 - `s3`：本地的 S3 文件存储，存上传的文件本身。
+- `redis`：缓存和限流计数。里面都是临时数据，清空了也不影响业务数据。
 
-第一次会下载两个镜像（合计约 1GB），需要等几分钟。
+第一次会下载三个镜像（合计约 1GB），需要等几分钟。
 
 ✅ 成功时最后几行类似：
 
 ```text
 ✔ Container supportflowai-db-1   Healthy
 ✔ Container supportflowai-s3-1   Healthy
+✔ Container supportflowai-redis-1 Healthy
 ```
 
 再确认一次：
@@ -195,7 +197,7 @@ docker compose up -d --wait
 docker compose ps
 ```
 
-✅ `db` 和 `s3` 两行的 `STATUS` 都显示 `Up ... (healthy)`。
+✅ `db`、`s3` 和 `redis` 三行的 `STATUS` 都显示 `Up ... (healthy)`。
 
 ❌ 看到 `no configuration file provided`：你不在项目根目录，先 `cd ~/Documents/projects/SupportFlow.AI`。
 
@@ -246,12 +248,13 @@ cp .env.example .env
 alembic upgrade head
 ```
 
-✅ 成功：最后两行是
+✅ 成功：最后几行是
 
 ```text
 INFO  [alembic.runtime.migration] Running upgrade  -> 0001, initial core schema
 INFO  [alembic.runtime.migration] Running upgrade 0001 -> 0002, auth password hash and viewer role
 INFO  [alembic.runtime.migration] Running upgrade 0002 -> 0003, documents for s3 uploads
+INFO  [alembic.runtime.migration] Running upgrade 0003 -> 0004, ticket idempotency keys
 ```
 
 确认一下：
@@ -260,7 +263,7 @@ INFO  [alembic.runtime.migration] Running upgrade 0002 -> 0003, documents for s3
 alembic current
 ```
 
-✅ 显示 `0003 (head)`。
+✅ 显示 `0004 (head)`。
 
 ⚠️ 这里只能用 `alembic upgrade head`。**不要**运行 `alembic revision --autogenerate`：那条命令是"写一个新的 migration 文件"，只有修改了 `models.py` 之后才需要用。
 
@@ -408,9 +411,9 @@ source .venv/bin/activate
 pytest -q
 ```
 
-✅ 成功：最后一行是 `50 passed`。
+✅ 成功：最后一行是 `72 passed`。
 
-测试用的是另一个数据库 `supportflow_test` 和另一个 S3 bucket `supportflow-documents-test`，不会影响你在网页上看到的数据。
+测试用的是另一个数据库 `supportflow_test`、另一个 S3 bucket `supportflow-documents-test` 和 Redis 的 15 号库，不会影响你在网页上看到的数据。
 
 ---
 
@@ -516,6 +519,9 @@ docker compose up -d --wait
 | 上传时显示 "Cannot reach file storage" | S3 容器没启动 | 终端 1 运行 `docker compose up -d --wait` |
 | 上传显示 "Only PDF, TXT and Markdown" | 文件类型不支持 | 换成 `.pdf`、`.txt` 或 `.md` 文件 |
 | 上传显示 "Files must be 10 MB or smaller" | 文件超过 10MB | 换一个小一点的文件 |
+| AI Assistant 显示 "temporarily unavailable" | Redis 容器没启动，后端无法确认额度（503） | 终端 1 运行 `docker compose up -d --wait` |
+| AI Assistant 显示 "Too many requests" | 10 秒内提问超过 3 次（429） | 等几秒再问，这是正常的 |
+| 拉取新代码后创建 ticket 报错 500 | 没有运行新的 migration | 在 backend 目录运行 `alembic upgrade head` |
 | 重启 Docker 后 Download 失败 | 本地 S3 的文件存在内存里，重启就没了 | 重新上传 |
 | `Target database is not up to date` | 运行了 `alembic revision` | 改成运行 `alembic upgrade head` |
 | `Address already in use` / `address already in use` | 8000 或 3000 端口被别的程序占了 | 关掉那个程序；或者后端用 `--port 8001`，前端用 `BACKEND_URL=http://localhost:8001 npm run dev` 启动 |
@@ -533,13 +539,13 @@ docker compose up -d --wait
 
 全部打勾，就说明环境搭好了：
 
-- [ ] `docker compose ps` 里 `db` 和 `s3` 都显示 `(healthy)`
-- [ ] `alembic current` 显示 `0003 (head)`
+- [ ] `docker compose ps` 里 `db`、`s3` 和 `redis` 都显示 `(healthy)`
+- [ ] `alembic current` 显示 `0004 (head)`
 - [ ] http://localhost:8000/docs 能打开
 - [ ] 用 alice@example.com / password123 登录后，Acme Support 里能看到 5 个 ticket
 - [ ] 用 carol@example.com 登录，看不到创建表单和编辑按钮
 - [ ] 新建 ticket → 重启后端 → 刷新页面，ticket 还在
 - [ ] Documents 页面上传 `handbook.txt`，状态变成 `UPLOADED`，能下载
-- [ ] `pytest -q` 显示 `50 passed`
+- [ ] `pytest -q` 显示 `72 passed`
 
 更多原理说明（为什么要分层、约束和索引、Transaction、Alembic、Docker 数据存在哪）见项目根目录的 [README.md](../README.md)。

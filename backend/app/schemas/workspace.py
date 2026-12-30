@@ -10,12 +10,17 @@ class WorkspaceCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
 
 
-class WorkspaceResponse(BaseModel):
+class WorkspaceDetails(BaseModel):
+    """The part that is the same for every member, and therefore safe to share in the cache."""
+
     id: UUID
     name: str
-    role: Role  # the current user's role in this workspace
     member_count: int
     created_at: datetime
+
+
+class WorkspaceResponse(WorkspaceDetails):
+    role: Role  # the current user's role in this workspace
 
 
 class MemberCreate(BaseModel):

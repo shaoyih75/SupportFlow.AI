@@ -7,7 +7,7 @@ and never raise HTTP errors (the Route / dependency does that).
 from typing import Protocol
 from uuid import UUID
 
-from app.models import Document, Ticket, TicketPriority, TicketStatus, User, Workspace, WorkspaceMember
+from app.models import Document, Ticket, TicketIdempotencyKey, TicketPriority, TicketStatus, User, Workspace, WorkspaceMember
 
 
 class UserRepository(Protocol):
@@ -42,6 +42,11 @@ class TicketRepository(Protocol):
     ) -> tuple[list[Ticket], int]: ...
     def update(self, ticket: Ticket, changes: dict) -> Ticket: ...
     def delete(self, ticket: Ticket) -> None: ...
+
+
+class TicketIdempotencyRepository(Protocol):
+    def claim(self, record: TicketIdempotencyKey) -> bool: ...
+    def get(self, *, workspace_id: UUID, actor_user_id: UUID, key: str) -> TicketIdempotencyKey | None: ...
 
 
 class DocumentRepository(Protocol):

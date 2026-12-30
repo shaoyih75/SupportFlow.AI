@@ -4,7 +4,7 @@ import { useParams } from "next/navigation";
 import { useState, type FormEvent } from "react";
 import { ErrorState, LoadingState } from "@/components/AsyncStates";
 import { PageHeader } from "@/components/PageHeader";
-import { askAssistant } from "@/lib/api";
+import { askAssistant, describeError } from "@/lib/api";
 import type { AssistantAnswer } from "@/lib/types";
 
 export default function AssistantPage() {
@@ -20,8 +20,8 @@ export default function AssistantPage() {
     setResult(null);
     try {
       setResult(await askAssistant(workspaceId, question.trim()));
-    } catch {
-      setError("The assistant is unavailable right now");
+    } catch (err) {
+      setError(describeError(err));
     } finally {
       setLoading(false);
     }

@@ -17,6 +17,9 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 # Tests upload real files to the local S3, in their own bucket so dev files are never touched.
 os.environ["S3_BUCKET"] = os.environ.get("TEST_S3_BUCKET", "supportflow-documents-test")
 
+# Its own logical Redis database: it is emptied before every test.
+os.environ["REDIS_URL"] = os.environ.get("TEST_REDIS_URL", "redis://localhost:6379/15")
+
 from pathlib import Path  # noqa: E402
 
 import pytest  # noqa: E402
@@ -26,6 +29,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
 from app.db.session import SessionLocal, engine, transaction  # noqa: E402
+from app.deps import get_redis  # noqa: E402
 from app.main import app  # noqa: E402
 from app.seed import seed  # noqa: E402
 
@@ -48,6 +52,12 @@ def seeded_data():
         conn.execute(text("TRUNCATE messages, tickets, documents, workspace_members, workspaces, users CASCADE"))
     with SessionLocal() as session, transaction(session):
         seed(session)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def empty_redis():
+    get_redis().flushdb()
     yield
 
 

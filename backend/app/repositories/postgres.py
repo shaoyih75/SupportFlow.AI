@@ -1,9 +1,10 @@
 from uuid import UUID
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from app.models import Document, Ticket, TicketPriority, TicketStatus, User, Workspace, WorkspaceMember
+from app.models import Document, Ticket, TicketIdempotencyKey, TicketPriority, TicketStatus, User, Workspace, WorkspaceMember
 
 
 class PostgresUserRepository:
@@ -129,6 +130,37 @@ class PostgresTicketRepository:
     def delete(self, ticket: Ticket) -> None:
         self.session.delete(ticket)
         self.session.flush()
+
+
+class PostgresTicketIdempotencyRepository:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def claim(self, record: TicketIdempotencyKey) -> bool:
+        """True if this request is the first with its key. The UNIQUE constraint decides, not a
+        SELECT beforehand. If another transaction is inserting the same key right now, PostgreSQL
+        makes this INSERT wait: it returns False once the other commits, True if it rolls back."""
+        stmt = (
+            insert(TicketIdempotencyKey)
+            .values(
+                workspace_id=record.workspace_id,
+                actor_user_id=record.actor_user_id,
+                key=record.key,
+                request_hash=record.request_hash,
+                response=record.response,
+            )
+            .on_conflict_do_nothing(constraint="uq_ticket_idempotency_key")
+            .returning(TicketIdempotencyKey.id)
+        )
+        return self.session.scalar(stmt) is not None
+
+    def get(self, *, workspace_id: UUID, actor_user_id: UUID, key: str) -> TicketIdempotencyKey | None:
+        stmt = select(TicketIdempotencyKey).where(
+            TicketIdempotencyKey.workspace_id == workspace_id,
+            TicketIdempotencyKey.actor_user_id == actor_user_id,
+            TicketIdempotencyKey.key == key,
+        )
+        return self.session.scalar(stmt)
 
 
 class PostgresDocumentRepository:

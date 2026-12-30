@@ -14,18 +14,25 @@ from uuid import UUID
 import jwt
 from fastapi import Depends
 from fastapi.security import OAuth2PasswordBearer
+from redis import Redis
 from sqlalchemy.orm import Session
 
 from app.auth.security import decode_access_token
+from app.cache.model_cache import ModelCache
+from app.cache.rate_limit import RateLimiter
+from app.cache.redis_client import create_redis
+from app.config import AI_ANSWER_LIMIT, AI_ANSWER_WINDOW_SECONDS, CACHE_TTL_SECONDS
 from app.db.session import get_session
 from app.errors import ForbiddenError, UnauthorizedError
 from app.models import Role, User, WorkspaceMember
 from app.repositories.postgres import (
     PostgresDocumentRepository,
+    PostgresTicketIdempotencyRepository,
     PostgresTicketRepository,
     PostgresUserRepository,
     PostgresWorkspaceRepository,
 )
+from app.services.answer_service import AnswerService
 from app.services.document_service import DocumentService
 from app.services.ticket_service import TicketService
 from app.services.user_service import UserService
@@ -51,19 +58,31 @@ def get_ticket_repository(session: Session = Depends(get_session)) -> PostgresTi
     return PostgresTicketRepository(session)
 
 
+@lru_cache
+def get_redis() -> Redis:
+    # One client (= one connection pool) for the whole process. Creating it does not connect,
+    # so the API starts even while Redis is down.
+    return create_redis()
+
+
+def get_cache(redis: Redis = Depends(get_redis)) -> ModelCache:
+    return ModelCache(redis, ttl_seconds=CACHE_TTL_SECONDS)
+
+
 def get_workspace_service(
     session: Session = Depends(get_session),
     workspaces: PostgresWorkspaceRepository = Depends(get_workspace_repository),
     users: PostgresUserRepository = Depends(get_user_repository),
+    cache: ModelCache = Depends(get_cache),
 ) -> WorkspaceService:
-    return WorkspaceService(session, workspaces, users)
+    return WorkspaceService(session, workspaces, users, cache)
 
 
 def get_ticket_service(
     session: Session = Depends(get_session),
     tickets: PostgresTicketRepository = Depends(get_ticket_repository),
 ) -> TicketService:
-    return TicketService(session, tickets)
+    return TicketService(session, tickets, PostgresTicketIdempotencyRepository(session))
 
 
 @lru_cache
@@ -75,8 +94,17 @@ def get_storage() -> S3Storage:
 def get_document_service(
     session: Session = Depends(get_session),
     storage: S3Storage = Depends(get_storage),
+    cache: ModelCache = Depends(get_cache),
 ) -> DocumentService:
-    return DocumentService(session, PostgresDocumentRepository(session), storage)
+    return DocumentService(session, PostgresDocumentRepository(session), storage, cache)
+
+
+def get_answer_service(
+    session: Session = Depends(get_session),
+    redis: Redis = Depends(get_redis),
+) -> AnswerService:
+    limiter = RateLimiter(redis, limit=AI_ANSWER_LIMIT, window_seconds=AI_ANSWER_WINDOW_SECONDS)
+    return AnswerService(PostgresDocumentRepository(session), limiter)
 
 
 def get_user_service(
@@ -140,3 +168,4 @@ can_write_tickets = require_workspace_role("OWNER", "MEMBER")
 can_delete_tickets = require_workspace_role("OWNER")
 can_manage_members = require_workspace_role("OWNER")
 can_upload_documents = require_workspace_role("OWNER", "MEMBER")
+can_ask_assistant = require_workspace_member

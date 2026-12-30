@@ -1,6 +1,6 @@
 # SupportFlow.AI
 
-AI knowledge workflow platform for support teams. A FastAPI backend (Workspace + Ticket CRUD, JWT login, workspace RBAC, document upload to S3) and a Next.js + React frontend.
+AI knowledge workflow platform for support teams. A FastAPI backend (Workspace + Ticket CRUD, JWT login, workspace RBAC, document upload to S3, Redis cache and rate limiting) and a Next.js + React frontend.
 
 > **第一次搭建环境？先看 [新人上手指南（中文，逐步说明）](docs/onboarding.zh-CN.md)。** 每一步都写了要输入什么、成功时会看到什么、出错了怎么办。
 
@@ -34,11 +34,11 @@ git clone https://github.com/shaoyih75/SupportFlow.AI.git
 cd SupportFlow.AI
 ```
 
-### 2. Start the database and S3 (terminal 1, project root)
+### 2. Start the database, S3 and Redis (terminal 1, project root)
 
 ```bash
-docker compose up -d --wait                  # PostgreSQL + local S3; first run downloads ~1 GB
-docker compose ps                            # both db and s3 show (healthy)
+docker compose up -d --wait                  # PostgreSQL + local S3 + Redis; first run downloads ~1 GB
+docker compose ps                            # db, s3 and redis show (healthy)
 ```
 
 ### 3. Set up and start the backend (terminal 2, `backend/`)
@@ -49,8 +49,8 @@ python3 -m venv .venv                        # virtual environment for this proj
 source .venv/bin/activate                    # the prompt now starts with (.venv)
 pip install -r requirements.txt
 cp .env.example .env                         # DATABASE_URL / TEST_DATABASE_URL
-alembic upgrade head                         # create the six tables
-alembic current                              # shows: 0003 (head)
+alembic upgrade head                         # create the seven tables
+alembic current                              # shows: 0004 (head)
 python -m app.seed                           # demo users (password123), workspaces, tickets (safe to re-run)
 uvicorn app.main:app --reload --port 8000
 ```
@@ -125,6 +125,8 @@ After pulling new code, also run `pip install -r requirements.txt` and `alembic 
 | `Target database is not up to date` | `alembic revision` was run instead of `upgrade` | Run `alembic upgrade head` |
 | `command not found: alembic` / `uvicorn` / `pytest` | The virtual environment is not active | `source .venv/bin/activate` in `backend/` |
 | `address already in use` on 8000 or 3000 | Another app uses the port | Stop it, or use `--port 8001` and start the frontend with `BACKEND_URL=http://localhost:8001 npm run dev` |
+| The assistant answers "temporarily unavailable" (503) | The `redis` container is not running | `docker compose up -d --wait` |
+| Creating a ticket fails with 500 after pulling new code | Migration `0004` has not run | `alembic upgrade head` in `backend/` |
 | The sidebar shows "API offline" | The backend is not running | Start uvicorn in terminal 2 |
 | Upload: "Cannot reach file storage" / `Could not connect to the endpoint URL: http://localhost:4566` | The `s3` container is not running | `docker compose up -d --wait` |
 | Upload fails after restarting Docker; old documents can't be downloaded | The local S3 keeps files in memory only | Upload again (see [Local S3](#local-s3-for-development)) |
@@ -135,16 +137,17 @@ More Docker-specific problems: [Troubleshooting](#troubleshooting).
 
 - **Workspaces, Tickets and registration**: FastAPI on **PostgreSQL** (SQLAlchemy 2.0 + Alembic). Data survives API and container restarts.
 - **Documents**: file bytes in **S3**, metadata (filename, size, type, status) in PostgreSQL. See [Document upload](#document-upload-s3-presigned-post).
-- **AI Assistant**: the answer is still mock; it only matches question words against uploaded filenames. Real retrieval arrives with the RAG lessons.
+- **Redis**: short-lived copies of metadata and rate-limit counters. Losing it loses no business data. See [Redis](#redis-cache-rate-limit-idempotency).
+- **AI Assistant**: a real, rate-limited endpoint whose answer is still mock; it only matches question words against uploaded filenames. Real retrieval arrives with the RAG lessons.
 - **Login**: email + password → JWT access token, sent as `Authorization: Bearer <token>`. Demo users (password `password123`): `alice@example.com` (OWNER of Acme), `bob@example.com` (MEMBER of Acme, OWNER of his own workspace), `carol@example.com` (VIEWER of Acme). See [Permission model](#permission-model).
 
 ## Structure
 
 ```text
-docker-compose.yml        # PostgreSQL 17 (+ supportflow_test database) and a local S3 (LocalStack)
+docker-compose.yml        # PostgreSQL 17 (+ supportflow_test database) a local S3 (LocalStack) and Redis
 docker/s3-init.sh         # creates the S3 buckets and their CORS rule
 backend/
-  alembic/versions/       # 0001 core schema, 0002 auth + VIEWER role, 0003 documents for S3
+  alembic/versions/       # 0001 core schema, 0002 auth + VIEWER role, 0003 documents for S3, 0004 idempotency keys
   app/
     main.py               # app, CORS, request id middleware, routers
     api/                  # Routers: HTTP → function calls, status codes
@@ -153,6 +156,7 @@ backend/
     repositories/         # base.py (Protocols) + postgres.py (SQLAlchemy queries)
     models.py             # SQLAlchemy ORM models = how data is stored
     auth/security.py      # bcrypt password hashing, JWT create/decode
+    cache/                # Redis: client, cache-aside (model_cache.py), rate limiter (rate_limit.py)
     storage/s3.py         # the only code that talks to S3: presigned POST, HeadObject, download links
     db/                   # Base, engine, Session, transaction()
     deps.py               # Depends(): current user (JWT), membership + role checks, services
@@ -349,9 +353,69 @@ docker compose exec db psql -U supportflow -c "SELECT filename, storage_key, siz
 
 **Switching to real AWS S3:** create a private bucket, add the same CORS rule (with your real frontend origin), then in `backend/.env` set `S3_ENDPOINT_URL=` (empty), `S3_BUCKET`, `S3_REGION`, remove the two `S3_*_KEY` lines and set `AWS_PROFILE`. No code changes.
 
+## Redis: cache, rate limit, idempotency
+
+Three mechanisms for three different problems: a **cache** avoids repeated reads, a **rate limit** avoids too many requests, **idempotency** avoids doing one operation twice.
+
+| | Where | Mechanism | When Redis is down |
+|---|---|---|---|
+| Cache | `GET …/documents/{id}`, `GET /workspaces/{wid}` | cache-aside, 30 s TTL, deleted after a write commits | reads PostgreSQL (`X-Cache: BYPASS`) |
+| Rate limit | `POST …/ai/answers` | one shared counter per user and workspace: 3 per 10 s | **503**: fail closed, because an unlimited paid call is worse than none |
+| Idempotency | `POST …/tickets` | PostgreSQL `UNIQUE (workspace_id, actor_user_id, key)` | unaffected, it never used Redis |
+
+**Cache.** Permission check → Redis → on a miss, PostgreSQL, then store. Permissions themselves are never cached, so removing a member works immediately.
+- Every member shares the workspace entry, so it leaves out `role`, which differs per user.
+- Upload-complete and download links read PostgreSQL directly: they make decisions based on the status.
+- Deleting after the commit is not strict consistency. A reader that loaded the old row just before the commit can store it just after the delete; the TTL limits that to 30 seconds.
+
+**Rate limit.** A Lua script runs `INCR` and `EXPIRE` as one step, so a crash in between cannot leave a counter that never expires. Only the first request sets the expiry. The window is fixed, so a burst across its boundary is possible. Rejected requests count; invalid (422) and forbidden (403) ones do not.
+
+**Idempotency.** The client sends `Idempotency-Key: <uuid>`, new for each operation and reused for its retries.
+
+| Request | Result |
+|---|---|
+| new key | 201, ticket created |
+| same key, same body | 200, the original response, nothing created |
+| same key, different body | 409 `IDEMPOTENCY_KEY_REUSED` |
+| no key | 201 every time (no protection) |
+
+The key, a hash of the request and the response are stored in `ticket_idempotency_keys` in the same transaction as the ticket. A separate table, because the ticket can be edited or deleted before a retry arrives. Redis `SET NX` would not be enough: if its key is lost after the ticket is committed, the retry creates a second one. Old keys are not cleaned up yet; a job could delete them after e.g. 24 hours.
+
+### Health checks
+
+| | Question | Redis down | PostgreSQL down |
+|---|---|---|---|
+| `GET /health/live` | Is the process responding? (no → restart) | 200 | 200 |
+| `GET /health/ready` | Should it receive traffic? | 200 `degraded` | 503 `unavailable` |
+
+### Try it
+
+Define `API`, `WS_A` and `ALICE_TOKEN` as in [curl examples](#curl-examples), then:
+
+```bash
+AUTH="Authorization: Bearer $ALICE_TOKEN"; JSON="Content-Type: application/json"
+
+# X-Cache: MISS, then HIT
+for i in 1 2 3; do curl -si "$API/workspaces/$WS_A" -H "$AUTH" | grep -i x-cache; done
+docker compose exec redis redis-cli TTL "sf:$WS_A:ws"
+
+# 200 200 200 429
+for i in 1 2 3 4; do curl -s -o /dev/null -w "%{http_code}\n" "$API/workspaces/$WS_A/ai/answers" \
+  -H "$AUTH" -H "$JSON" -d '{"question": "What is our refund policy?"}'; done
+
+# 201, then 200 with the same id
+for i in 1 2; do curl -s -w " %{http_code}\n" "$API/workspaces/$WS_A/tickets" -H "$AUTH" -H "$JSON" \
+  -H "Idempotency-Key: refund-82" -d '{"subject": "Refund", "priority": "HIGH"}'; done
+
+# Redis outage: ready says degraded; repeat the commands above
+docker compose stop redis
+curl -i http://localhost:8000/health/ready
+docker compose start redis
+```
+
 ## Database with Docker (step by step)
 
-PostgreSQL (and the local S3, see [Local S3](#local-s3-for-development)) run in Docker containers, so everyone gets the same setup from one command. FastAPI and Next.js run directly on your machine.
+PostgreSQL (and the local S3 and Redis) run in Docker containers, so everyone gets the same setup from one command. FastAPI and Next.js run directly on your machine.
 
 ### Step 1: Install Docker Desktop (once)
 
@@ -410,7 +474,7 @@ The first run prints something like:
 cd backend
 source .venv/bin/activate
 cp .env.example .env               # only the first time
-alembic upgrade head               # runs the existing migration(s): creates the six tables
+alembic upgrade head               # runs the existing migration(s): creates the seven tables
 python -m app.seed                 # demo users, workspaces and tickets (safe to re-run)
 ```
 
@@ -433,7 +497,7 @@ Why not `psql "$DATABASE_URL"`? `DATABASE_URL` is read by Python (`app/config.py
 
 | Command | What happens | Data |
 |---|---|---|
-| `docker compose up -d --wait` | Start (or restart) the database and S3 | kept (S3 files: lost on restart) |
+| `docker compose up -d --wait` | Start (or restart) the database, S3 and Redis | kept (S3 files: lost on restart) |
 | `docker compose ps` | Show status | kept |
 | `docker compose logs -f db` | Follow the database logs (`Ctrl + C` to stop following) | kept |
 | `docker compose stop` | Stop the container | kept |
@@ -501,6 +565,13 @@ pytest -q        # migrates supportflow_test (downgrade base → upgrade head), 
 | upload never sent → `EXPIRED` only after the deadline + grace; a late `complete` or a file landing after `EXPIRED` → `UPLOADED` | upload-complete (S3 first, clock second) |
 | `../../etc/passwd.txt` is stored as `passwd.txt`, key chosen by the server | `clean_filename` + server-generated key |
 | VIEWER can't upload; Alice can't upload into Bob's workspace; Bob's document id under Acme → 404 | Lesson 6 permission chain |
+| **Lesson 8** (`tests/test_redis_reliability.py`, real Redis) | |
+| second read is a HIT; upload-complete and member changes invalidate | cache-aside + delete after commit |
+| removed member → 403 although the data is still cached; `role` is never shared | permission check before the cache |
+| 4th answer → 429 + `Retry-After`; two API instances share one quota | Redis counter (Lua) |
+| 8 concurrent creates with one key → one ticket, also without Redis | PostgreSQL unique constraint |
+| crash after claiming the key → the retry still creates the ticket | one transaction for key + ticket |
+| Redis down → documents 200 `BYPASS`, answers 503, ready 200 `degraded` | per-feature fallback |
 
 ## Environment variables
 
@@ -516,6 +587,9 @@ Backend (`backend/.env`, see `.env.example`):
 | `S3_BUCKET` | `supportflow-documents` | Bucket for uploaded files (`TEST_S3_BUCKET`, default `supportflow-documents-test`, for pytest) |
 | `S3_REGION` | `us-east-1` | |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | `test` / `test` locally | For AWS, leave unset and use `AWS_PROFILE` (boto3's normal credential chain) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Cache and rate-limit counters (`TEST_REDIS_URL`, default database `15`, is emptied by pytest) |
+| `CACHE_TTL_SECONDS` | `30` | Longest time a cached value can be stale |
+| `AI_ANSWER_LIMIT` / `AI_ANSWER_WINDOW_SECONDS` | `3` / `10` | Answers per user and workspace in each window |
 
 Frontend:
 
@@ -530,27 +604,29 @@ Copy `frontend/.env.example` to `frontend/.env.local` to change them.
 
 | Method | Endpoint | Success | Who | Notes |
 |---|---|---|---|---|
-| GET | `/health` | 200 | anyone | |
+| GET | `/health/live` | 200 | anyone | process is responding; `/health` still works too |
+| GET | `/health/ready` | 200 | anyone | `ready` or `degraded` (no Redis); 503 `unavailable` (no PostgreSQL) |
 | POST | `/api/auth/register` | 201 | anyone | user + personal workspace + OWNER membership in one transaction; 409 on duplicate email |
 | POST | `/api/auth/login` | 200 | anyone | JSON `{email, password}` → `{access_token, token_type: "bearer"}`; 401 on bad credentials |
 | POST | `/api/auth/token` | 200 | anyone | same, as a form (`username` = email): powers Swagger's **Authorize** button |
 | GET | `/api/auth/me` | 200 | logged in | the token's user |
 | GET | `/api/workspaces` | 200 | logged in | workspaces with an ACTIVE membership, with your role |
 | POST | `/api/workspaces` | 201 | logged in | creator becomes OWNER |
-| GET | `/api/workspaces/{wid}` | 200 | any member | includes your role |
+| GET | `/api/workspaces/{wid}` | 200 | any member | includes your role; cached (`X-Cache`) |
 | GET | `/api/workspaces/{wid}/members` | 200 | any member | |
 | POST | `/api/workspaces/{wid}/members` | 201 | OWNER | body `{email, role}`; 404 unknown email, 409 already a member |
 | DELETE | `/api/workspaces/{wid}/members/{user_id}` | 204 | OWNER | sets status REMOVED; 409 for the last OWNER |
 | GET | `/api/workspaces/{wid}/tickets` | 200 | any member | `page`, `page_size` (1–100), `status`, `priority` |
-| POST | `/api/workspaces/{wid}/tickets` | 201 | OWNER, MEMBER | body `{subject, priority}`; status starts `OPEN` |
+| POST | `/api/workspaces/{wid}/tickets` | 201 | OWNER, MEMBER | body `{subject, priority}`; status starts `OPEN`. Optional `Idempotency-Key`: a retry returns 200 with the original ticket, 409 if the body differs |
 | GET | `/api/workspaces/{wid}/tickets/{id}` | 200 | any member | 404 if the ticket is not in that workspace |
 | PATCH | `/api/workspaces/{wid}/tickets/{id}` | 200 | OWNER, MEMBER | any of `subject`, `priority`, `status` |
 | DELETE | `/api/workspaces/{wid}/tickets/{id}` | 204 | OWNER | |
 | GET | `/api/workspaces/{wid}/documents` | 200 | any member | newest first, all statuses |
 | POST | `/api/workspaces/{wid}/documents/upload-init` | 201 | OWNER, MEMBER | body `{filename, content_type, size_bytes}` → PENDING document + presigned POST (5 min) |
 | POST | `/api/workspaces/{wid}/documents/{id}/upload-complete` | 200 | OWNER, MEMBER | checks the object in S3 → UPLOADED; safe to retry. 409 `UPLOAD_NOT_FOUND` / `UPLOAD_EXPIRED`, 400 `UPLOAD_REJECTED` |
-| GET | `/api/workspaces/{wid}/documents/{id}` | 200 | any member | metadata |
+| GET | `/api/workspaces/{wid}/documents/{id}` | 200 | any member | metadata; cached (`X-Cache`) |
 | GET | `/api/workspaces/{wid}/documents/{id}/download-url` | 200 | any member | 5-minute S3 download link; 409 until UPLOADED |
+| POST | `/api/workspaces/{wid}/ai/answers` | 200 | any member | body `{question}` → `{answer, citations}` (mock); 429 with `Retry-After`, 503 without Redis |
 
 Every workspace route answers 401 without a valid token and 403 for non-members, before checking anything else.
 
