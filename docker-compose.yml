@@ -34,5 +34,20 @@ services:
       timeout: 3s
       retries: 30
 
+  # Shared by every API instance: cached metadata and rate-limit counters. Never the only copy of
+  # business data, so persistence is off: a restart just empties the cache and resets the counters.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"                     # no password, so only reachable from this machine
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+      start_interval: 1s                          # `up --wait` does not have to wait 10s for the first check
+
 volumes:
   pgdata:

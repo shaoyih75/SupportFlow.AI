@@ -29,3 +29,15 @@ S3_SECRET_ACCESS_KEY = os.environ.get("S3_SECRET_ACCESS_KEY", "test" if S3_ENDPO
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB: the real file size limit
 UPLOAD_URL_EXPIRES_SECONDS = 300  # a presigned upload is valid for 5 minutes
+
+# ---------- Redis (cache + rate limiting) ----------
+REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
+# Short on purpose: when Redis is down, a request should fall back quickly, not hang.
+REDIS_TIMEOUT_SECONDS = 0.3
+
+# How long a cached value may be stale if an invalidation is missed.
+CACHE_TTL_SECONDS = int(os.environ.get("CACHE_TTL_SECONDS", "30"))
+
+# Per user, per workspace. Teaching values; a real quota is a product decision.
+AI_ANSWER_LIMIT = int(os.environ.get("AI_ANSWER_LIMIT", "3"))
+AI_ANSWER_WINDOW_SECONDS = int(os.environ.get("AI_ANSWER_WINDOW_SECONDS", "10"))

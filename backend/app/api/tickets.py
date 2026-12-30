@@ -1,6 +1,7 @@
+from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Header, Query, Response
 
 from app.deps import can_delete_tickets, can_read, can_write_tickets, get_ticket_service
 from app.models import TicketPriority, TicketStatus, WorkspaceMember
@@ -30,10 +31,17 @@ def list_tickets(
 def create_ticket(
     workspace_id: UUID,
     payload: TicketCreate,
+    response: Response,
+    idempotency_key: Annotated[str | None, Header(min_length=1, max_length=100)] = None,
     membership: WorkspaceMember = Depends(can_write_tickets),
     service: TicketService = Depends(get_ticket_service),
 ):
-    return service.create(workspace_id, payload)
+    """Send an `Idempotency-Key` header (a new UUID per operation) to make retries safe: the same key
+    with the same body returns the original ticket with 200; with a different body, 409."""
+    ticket, created = service.create(workspace_id, membership.user_id, payload, idempotency_key)
+    if not created:
+        response.status_code = 200
+    return ticket
 
 
 @router.get("/{ticket_id}", response_model=TicketResponse)

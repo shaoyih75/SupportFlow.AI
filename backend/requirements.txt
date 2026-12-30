@@ -16,6 +16,9 @@ python-multipart==0.0.32   # form login for Swagger's Authorize button
 # file storage
 boto3==1.43.126            # AWS SDK: S3 presigned uploads, HeadObject
 
+# cache and rate limiting
+redis==8.2.1
+
 # testing
 pytest==8.3.4
 httpx==0.28.1

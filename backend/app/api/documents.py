@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response
 
 from app.deps import can_read, can_upload_documents, get_document_service
 from app.models import WorkspaceMember
@@ -47,10 +47,13 @@ def complete_upload(
 def get_document(
     workspace_id: UUID,
     document_id: UUID,
-    membership: WorkspaceMember = Depends(can_read),
+    response: Response,
+    membership: WorkspaceMember = Depends(can_read),  # runs before the cache is read, on every request
     service: DocumentService = Depends(get_document_service),
 ):
-    return service.get(workspace_id, document_id)
+    """Cached metadata. The `X-Cache` header says HIT, MISS or BYPASS (Redis is down)."""
+    document, response.headers["X-Cache"] = service.get(workspace_id, document_id)
+    return document
 
 
 @router.get("/{document_id}/download-url", response_model=DownloadUrlResponse)

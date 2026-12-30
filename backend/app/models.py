@@ -9,6 +9,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from sqlalchemy import BigInteger, CheckConstraint, DateTime, ForeignKey, Index, String, Text, UniqueConstraint
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, utcnow
@@ -132,6 +133,28 @@ class Ticket(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="OPEN")
 
     messages: Mapped[list["Message"]] = relationship(back_populates="ticket")
+
+
+class TicketIdempotencyKey(Base):
+    """One row per "create ticket" operation that carried an Idempotency-Key, written in the same
+    transaction as the ticket. Separate from `tickets` because tickets can later be edited or
+    deleted, and a retry must still be compared with, and answered like, the ORIGINAL request."""
+
+    __tablename__ = "ticket_idempotency_keys"
+    __table_args__ = (
+        # The guarantee itself: of N concurrent requests with one key, only one can insert.
+        # actor_user_id is in the scope, so two users who pick the same key never collide.
+        UniqueConstraint("workspace_id", "actor_user_id", "key", name="uq_ticket_idempotency_key"),
+    )
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("workspaces.id", ondelete="CASCADE"), nullable=False)
+    actor_user_id: Mapped[UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    key: Mapped[str] = mapped_column(String(100), nullable=False)
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)  # SHA-256 of the request
+    response: Mapped[dict] = mapped_column(JSONB, nullable=False)  # what the first request returned
+    # For a future cleanup job: keys only need to outlive the client's retries (e.g. 24 hours).
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
 
 class Message(Base):

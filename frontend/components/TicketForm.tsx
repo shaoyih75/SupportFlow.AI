@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { ApiError, createTicket, describeError, type FieldErrors } from "@/lib/api";
 import type { Ticket, TicketPriority } from "@/lib/types";
 
@@ -19,15 +19,21 @@ export function TicketForm({ workspaceId, onCreated }: TicketFormProps) {
   const [submitting, setSubmitting] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
+  // The submission that has not succeeded yet. Submitting the same content again is a retry and keeps
+  // its key; changed content is a new operation and gets a new one.
+  const pending = useRef<{ content: string; key: string } | null>(null);
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     setSubmitting(true);
     setFieldErrors({});
     setFormError(null);
+    const content = JSON.stringify([workspaceId, subject, priority]);
+    if (pending.current?.content !== content) pending.current = { content, key: crypto.randomUUID() };
     try {
       // No client-side length check on purpose: let FastAPI's 422 drive the field errors.
-      const ticket = await createTicket(workspaceId, { subject, priority });
+      const ticket = await createTicket(workspaceId, { subject, priority }, pending.current.key);
+      pending.current = null;
       setSubject("");
       onCreated(ticket);
     } catch (err) {

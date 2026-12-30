@@ -1,5 +1,5 @@
 // Frontend/backend boundary. Every page gets data through these functions.
-// Workspaces, Tickets and Documents come from FastAPI; only the Assistant's answer is still mock.
+// Everything comes from FastAPI; the Assistant's answer there is still mock.
 //
 // Auth: every request carries `Authorization: Bearer <token>`. The UI may hide buttons a role
 // can't use, but the backend re-checks every request: the frontend is never the security boundary.
@@ -185,9 +185,16 @@ export async function getTicket(workspaceId: string, ticketId: string): Promise<
   return toTicket(await request<TicketJson>(`/workspaces/${workspaceId}/tickets/${ticketId}`));
 }
 
-export async function createTicket(workspaceId: string, input: TicketCreate): Promise<Ticket> {
+// idempotencyKey identifies one "create" operation: reuse it when retrying, use a new one for a new
+// ticket. The backend then never creates the same ticket twice, even if a response was lost.
+export async function createTicket(
+  workspaceId: string,
+  input: TicketCreate,
+  idempotencyKey: string,
+): Promise<Ticket> {
   const data = await request<TicketJson>(`/workspaces/${workspaceId}/tickets`, {
     method: "POST",
+    headers: { "Idempotency-Key": idempotencyKey },
     body: JSON.stringify(input),
   });
   return toTicket(data);
@@ -314,23 +321,18 @@ function postToS3(
   });
 }
 
-// ---------- assistant (answer still mock; real retrieval + LLM comes in the RAG lessons) ----------
+// ---------- assistant (the backend's answer is still mock; its rate limit is real) ----------
 
+type AnswerJson = { answer: string; citations: { document_id: string; filename: string }[] };
+
+// 429 when asking too often, 503 while the backend cannot check the limit (Redis is down).
 export async function askAssistant(workspaceId: string, question: string): Promise<AssistantAnswer> {
-  const documents = await getDocuments(workspaceId);
-  const words = question.toLowerCase().split(/\W+/).filter((w) => w.length > 3);
-  const matches = documents.filter(
-    (d) => d.status === "UPLOADED" && words.some((w) => d.filename.toLowerCase().includes(w)),
-  );
-
-  if (matches.length === 0) {
-    return {
-      answer: "I couldn't find enough evidence in this workspace's documents to answer that.",
-      citations: [],
-    };
-  }
+  const data = await request<AnswerJson>(`/workspaces/${workspaceId}/ai/answers`, {
+    method: "POST",
+    body: JSON.stringify({ question }),
+  });
   return {
-    answer: `Mock answer: based on ${matches.length} document(s), here is what the knowledge base says. Real retrieval + LLM answers arrive in a later phase.`,
-    citations: matches.map((d) => ({ documentId: d.id, documentTitle: d.filename })),
+    answer: data.answer,
+    citations: data.citations.map((c) => ({ documentId: c.document_id, documentTitle: c.filename })),
   };
 }
